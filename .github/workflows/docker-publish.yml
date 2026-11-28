@@ -14,11 +14,20 @@ on:
         type: string
         default: ""
 
+      sync_readme:
+        description: Copy README.md into the Docker Hub repository overview after publishing
+        required: false
+        type: boolean
+        default: false
+
     secrets:
       dockerhub_username:
         required: true
       dockerhub_token:
         required: true
+      dockerhub_description_token:
+        description: Optional token with permission to edit repository overview (falls back to dockerhub_token)
+        required: false
 
 jobs:
   docker:
@@ -91,3 +100,47 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Copy README to Docker Hub overview
+        if: inputs.sync_readme
+        env:
+          IMAGE_NAME: ${{ inputs.image_name }}
+          DOCKERHUB_USERNAME: ${{ secrets.dockerhub_username }}
+          DOCKERHUB_TOKEN: ${{ secrets.dockerhub_description_token || secrets.dockerhub_token }}
+        run: |
+          if [ ! -f README.md ]; then
+            echo "README.md not found; skipping overview sync"
+            exit 0
+          fi
+
+          namespace=${IMAGE_NAME%%/*}
+          repository=${IMAGE_NAME#*/}
+          if [ "$namespace" = "$IMAGE_NAME" ] || [ -z "$repository" ]; then
+            echo "::warning::Cannot sync overview: image name '$IMAGE_NAME' is not namespace/repository"
+            exit 0
+          fi
+          case "$repository" in
+            */*)
+              echo "::warning::Cannot sync overview: image name '$IMAGE_NAME' is not namespace/repository"
+              exit 0
+              ;;
+          esac
+
+          login_payload=$(jq -nc --arg username "$DOCKERHUB_USERNAME" --arg password "$DOCKERHUB_TOKEN" '{username: $username, password: $password}')
+          if ! token=$(curl -fsS -X POST https://hub.docker.com/v2/users/login/ -H 'Content-Type: application/json' --data "$login_payload" | jq -r '.token'); then
+            echo "::warning::Could not authenticate to Docker Hub; skipping overview sync"
+            exit 0
+          fi
+          if [ -z "$token" ] || [ "$token" = null ]; then
+            echo "::warning::Docker Hub returned no token; skipping overview sync"
+            exit 0
+          fi
+
+          jq -n --rawfile overview README.md '{full_description: $overview}' > /tmp/dockerhub-overview.json
+          status=$(curl -sS -o /tmp/dockerhub-response.json -w '%{http_code}' -X PATCH "https://hub.docker.com/v2/repositories/${namespace}/${repository}/" -H "Authorization: Bearer ${token}" -H 'Content-Type: application/json' --data @/tmp/dockerhub-overview.json)
+          if [ "$status" -ge 200 ] && [ "$status" -lt 300 ]; then
+            echo "Updated Docker Hub overview for ${IMAGE_NAME}"
+          else
+            echo "::warning::Failed to update Docker Hub overview (HTTP ${status})"
+            cat /tmp/dockerhub-response.json
+          fi
